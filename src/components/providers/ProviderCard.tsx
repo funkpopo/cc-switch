@@ -1,10 +1,5 @@
 import { useMemo, useState, useEffect, type ReactNode } from "react";
-import {
-  AlertTriangle,
-  GripVertical,
-  ChevronDown,
-  ChevronUp,
-} from "lucide-react";
+import { GripVertical, ChevronDown, ChevronUp } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { QueryKey } from "@tanstack/react-query";
 import type {

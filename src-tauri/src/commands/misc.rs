@@ -1636,12 +1636,9 @@ mod tests {
         configured.claude_config_dir = Some(r"\\wsl.localhost\Ubuntu\home\me\.claude".into());
         configured.codex_config_dir = Some(r"\\wsl$\Ubuntu\home\me\.codex".into());
         crate::settings::update_settings(configured).unwrap();
-        let command = build_tool_lifecycle_command(
-            &["claude", "codex"],
-            ToolLifecycleAction::Install,
-            None,
-        )
-        .unwrap();
+        let command =
+            build_tool_lifecycle_command(&["claude", "codex"], ToolLifecycleAction::Install, None)
+                .unwrap();
         let env = tool_env_type_and_wsl_distro("claude");
         let distro = wsl_distro_for_tool("codex");
         let runs_in_wsl = tool_runs_in_wsl("claude");

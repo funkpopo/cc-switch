@@ -1670,3 +1670,39 @@ fn codex_primary_must_not_copy_windows_managed_login() {
         );
     });
 }
+
+#[test]
+fn resolve_dir_guards_stopped_wsl_unc_without_blocking_test_dirs() {
+    let local_spec = super::model::TargetSpec {
+        id: TargetId::Wsl("CcSwitchTestMissingDistro".into()),
+        enabled: true,
+        dir: Some(
+            std::env::temp_dir()
+                .join("cc-switch-wsl-sim")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        route: false,
+    };
+    assert_eq!(
+        sync::resolve_dir(&AppType::Claude, &local_spec, true).unwrap(),
+        local_spec.dir.as_deref().map(PathBuf::from)
+    );
+
+    #[cfg(windows)]
+    {
+        let unc_spec = super::model::TargetSpec {
+            id: TargetId::Wsl("CcSwitchTestMissingDistro".into()),
+            enabled: true,
+            dir: Some(r"\\wsl.localhost\CcSwitchTestMissingDistro\home\me\.claude".into()),
+            route: false,
+        };
+        assert_eq!(
+            sync::resolve_dir(&AppType::Claude, &unc_spec, false).unwrap(),
+            unc_spec.dir.as_deref().map(PathBuf::from)
+        );
+        let err = sync::resolve_dir(&AppType::Claude, &unc_spec, true)
+            .expect_err("stopped WSL UNC target must not be touched when allow_start is true");
+        assert!(err.to_string().contains("is not running"), "{err}");
+    }
+}

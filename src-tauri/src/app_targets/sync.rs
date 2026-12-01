@@ -172,7 +172,10 @@ pub fn resolve_dir(
             .map(crate::settings::resolve_override_path)),
         TargetId::Wsl(distro) => {
             #[cfg(windows)]
-            if allow_start && !wsl::is_running(distro) {
+            if allow_start
+                && spec.dir.as_deref().is_none_or(model::looks_like_wsl_unc)
+                && !wsl::is_running(distro)
+            {
                 return Err(AppError::Message(format!(
                     "WSL · {distro} is not running; start it manually"
                 )));

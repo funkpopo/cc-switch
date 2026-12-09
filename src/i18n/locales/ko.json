@@ -4585,6 +4585,9 @@
     "toolQueued": "대기 중, 다른 앱의 작업이 끝나기를 기다리는 중입니다",
     "toolElapsed": "{{time}} 경과",
     "installsFound": "설치 항목 {{count}}개를 찾았습니다.",
+    "sourceStandalone": "독립 설치",
+    "sourceDesktop": "데스크톱",
+    "sourceSystem": "시스템",
     "wslFlag": "플래그",
     "installHint": {
       "claude": "공식 스크립트로 설치하며, 실패하면 npm을 사용합니다",

@@ -4585,6 +4585,9 @@
     "toolQueued": "In der Warteschlange, wartet auf eine andere App",
     "toolElapsed": "{{time}} vergangen",
     "installsFound": "{{count}} Installationen gefunden",
+    "sourceStandalone": "Eigenständig",
+    "sourceDesktop": "Desktop",
+    "sourceSystem": "System",
     "wslFlag": "Flag",
     "installHint": {
       "claude": "Installiert mit dem offiziellen Skript, mit npm als Fallback",

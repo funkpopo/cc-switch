@@ -154,8 +154,15 @@ fn infer_install_source_classifies_channels() {
         (r"C:\Users\me\AppData\Local\pnpm\codex.cmd", "pnpm"),
         (
             r"C:\Users\me\AppData\Roaming\nvm\v22.0.0\codex.cmd",
-            "system",
+            "nvm",
         ),
+        (
+            r"C:\Users\Admin\AppData\Local\Author Software\nvm\installs\v24.20.0\opencode.cmd",
+            "nvm",
+        ),
+        (r"C:\Users\me\AppData\Roaming\npm\codex.cmd", "npm"),
+        (r"C:\Program Files\nodejs\copilot.cmd", "npm"),
+        ("/Users/me/.npm-global/bin/codex", "npm"),
         (r"C:\Users\me\scoop\shims\codex.cmd", "scoop"),
     ] {
         assert_eq!(infer_install_source(Path::new(path)), expected, "{path}");
@@ -1399,5 +1406,181 @@ fn opencode_desktop_sidecar_needs_the_gui_layout() {
     assert_eq!(
         infer_install_source_for_tool("opencode", &unrelated, &unrelated),
         "system"
+    );
+}
+
+#[test]
+fn infer_install_source_for_tool_classifies_desktop_npm_and_native() {
+    assert_eq!(
+        infer_install_source_for_tool(
+            "agy",
+            Path::new(r"C:\Users\Admin\.gemini\bin\agy.exe"),
+            Path::new(r"C:\Users\Admin\.gemini\bin\agy.exe"),
+        ),
+        "desktop"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "agy",
+            Path::new("/Users/me/.gemini/bin/agy"),
+            Path::new("/Users/me/.gemini/bin/agy"),
+        ),
+        "desktop"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "agy",
+            Path::new(r"C:\Users\Admin\AppData\Local\agy\bin\agy.exe"),
+            Path::new(r"C:\Users\Admin\AppData\Local\agy\bin\agy.exe"),
+        ),
+        "native"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "agy",
+            Path::new("/Users/me/.local/bin/agy"),
+            Path::new("/Users/me/.local/bin/agy"),
+        ),
+        "native"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "opencode",
+            Path::new(r"C:\Users\Admin\.opencode\bin\opencode.exe"),
+            Path::new(r"C:\Users\Admin\.opencode\bin\opencode.exe"),
+        ),
+        "native"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "copilot",
+            Path::new(r"C:\Users\Admin\AppData\Local\GitHubCopilotCLI\copilot.exe"),
+            Path::new(r"C:\Users\Admin\AppData\Local\GitHubCopilotCLI\copilot.exe"),
+        ),
+        "native"
+    );
+    assert_eq!(
+        infer_install_source_for_tool(
+            "opencode",
+            Path::new("/usr/local/bin/opencode"),
+            Path::new("/usr/local/lib/node_modules/opencode-ai/bin/opencode"),
+        ),
+        "npm"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let custom_cmd = dir.path().join("opencode.cmd");
+    std::fs::write(
+        &custom_cmd,
+        "@SET \"PATH=%~dp0;%PATH%\"\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\opencode-ai\\bin\\opencode\"\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        infer_install_source_for_tool("opencode", &custom_cmd, &custom_cmd),
+        "npm"
+    );
+}
+
+#[test]
+fn dedup_and_prune_collapses_nvm_v2_shims_and_inactive_versions() {
+    let make = |path: &str, source: &'static str| LocatedInstall {
+        path: PathBuf::from(path),
+        real: PathBuf::from(path),
+        source,
+        is_path_default: false,
+    };
+
+    // Collapses `.shim` when real NVM install exists under the same root, and transfers path_default.
+    let active_dir = r"C:\Users\Admin\AppData\Local\Author Software\nvm\installs\v24.20.0";
+    let real_cmd = format!(r"{active_dir}\copilot.cmd");
+    let shim_exe = r"C:\Users\Admin\AppData\Local\Author Software\nvm\.shim\copilot.exe";
+    let native_exe = r"C:\Users\Admin\AppData\Local\GitHubCopilotCLI\copilot.exe";
+    let mut installs = vec![
+        make(shim_exe, "nvm"),
+        make(&real_cmd, "nvm"),
+        make(native_exe, "native"),
+    ];
+    let mut path_default = Some(PathBuf::from(shim_exe));
+    dedup_and_prune_located_installs(
+        &mut installs,
+        &mut path_default,
+        &[PathBuf::from(active_dir)],
+    );
+    let paths: Vec<String> = installs
+        .iter()
+        .map(|i| i.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(paths, vec![real_cmd.clone(), native_exe.to_string()]);
+    assert_eq!(path_default, Some(PathBuf::from(&real_cmd)));
+
+    // Preserves `.shim` when it is the ONLY entry under that nvm root.
+    let mut solo = vec![make(shim_exe, "nvm")];
+    let mut solo_default = Some(PathBuf::from(shim_exe));
+    dedup_and_prune_located_installs(&mut solo, &mut solo_default, &[]);
+    assert_eq!(solo.len(), 1);
+    assert_eq!(solo[0].path, PathBuf::from(shim_exe));
+
+    // Prunes inactive NVM node version while keeping active NVM + independent native/desktop installs.
+    let inactive_nvm = r"C:\Users\Admin\AppData\Local\Author Software\nvm\installs\v20.10.0\opencode.cmd";
+    let active_nvm = format!(r"{active_dir}\opencode.cmd");
+    let opencode_native = r"C:\Users\Admin\.opencode\bin\opencode.exe";
+    let mut multi = vec![
+        make(inactive_nvm, "nvm"),
+        make(&active_nvm, "nvm"),
+        make(opencode_native, "native"),
+    ];
+    let mut multi_default = Some(PathBuf::from(&active_nvm));
+    dedup_and_prune_located_installs(
+        &mut multi,
+        &mut multi_default,
+        &[PathBuf::from(active_dir)],
+    );
+    let multi_paths: Vec<String> = multi
+        .iter()
+        .map(|i| i.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        multi_paths,
+        vec![active_nvm, opencode_native.to_string()]
+    );
+}
+
+#[test]
+fn scoop_shim_target_parses_target_executable_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let shims = dir.path().join("shims");
+    let app_dir = dir.path().join("apps").join("codex").join("current");
+    std::fs::create_dir_all(&shims).unwrap();
+    std::fs::create_dir_all(&app_dir).unwrap();
+
+    let exe = shims.join("codex.exe");
+    let shim = shims.join("codex.shim");
+    let target = app_dir.join("codex.exe");
+    std::fs::write(&exe, b"").unwrap();
+    std::fs::write(&target, b"").unwrap();
+    std::fs::write(&shim, format!("path = \"{}\"\r\nargs = \r\n", target.display())).unwrap();
+
+    assert_eq!(scoop_shim_target(&exe), Some(target));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_preferred_path_default_prefers_nvm_real_install_over_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let nvm_root = dir.path().join("Author Software").join("nvm");
+    let shim_dir = nvm_root.join(".shim");
+    let real_dir = nvm_root.join("installs").join("v24.20.0");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::create_dir_all(&real_dir).unwrap();
+
+    let shim_exe = shim_dir.join("copilot.exe");
+    let real_cmd = real_dir.join("copilot.cmd");
+    std::fs::write(&shim_exe, b"").unwrap();
+    std::fs::write(&real_cmd, b"@echo off\r\n").unwrap();
+
+    let raw = format!("{}\r\n{}\r\n", shim_exe.display(), real_cmd.display());
+    assert_eq!(
+        windows_preferred_path_default("copilot", &raw, None),
+        Some(real_cmd)
     );
 }

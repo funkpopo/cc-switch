@@ -87,7 +87,7 @@ export function ToolUpgradeConfirmDialog({
               <ul className="space-y-1">
                 {plan.installs.map((inst) => (
                   <li key={inst.path}>
-                    <ToolInstallRow inst={inst} />
+                    <ToolInstallRow inst={inst} tool={plan.tool} />
                   </li>
                 ))}
               </ul>

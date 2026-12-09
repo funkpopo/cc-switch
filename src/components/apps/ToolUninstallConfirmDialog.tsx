@@ -120,7 +120,7 @@ export function ToolUninstallConfirmDialog({
                       onChange={() => setSelectedPath(candidate.path)}
                     />
                     <div className="min-w-0 flex-1 space-y-1">
-                      <ToolInstallRow inst={candidate} />
+                      <ToolInstallRow inst={candidate} tool={tool} />
                       {candidate.unavailable_reason && (
                         <p className="break-words text-caption text-fg-2">
                           {candidate.unavailable_reason}

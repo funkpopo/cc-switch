@@ -527,6 +527,113 @@ describe("AppsPage layout, grouping and diagnostics", () => {
     expect(mocks.info).not.toHaveBeenCalled();
   });
 
+  it("displays readable install source pills and de-noises non-conflicting multi-install rows", async () => {
+    vi.resetModules();
+    mocks.listToolInstallations.mockImplementation(async (tools: string[]) =>
+      tools.map((tool) => {
+        if (tool === "opencode") {
+          return {
+            tool,
+            installs: [
+              {
+                path: "C:/nvm/v24.20.0/opencode.cmd",
+                source: "nvm",
+                is_path_default: true,
+              },
+              {
+                path: "C:/Users/Admin/.opencode/bin/opencode.exe",
+                source: "native",
+                is_path_default: false,
+              },
+              {
+                path: "/usr/local/bin/opencode",
+                source: "system",
+                is_path_default: false,
+              },
+            ],
+            is_wsl: false,
+          };
+        }
+        if (tool === "agy") {
+          return {
+            tool,
+            installs: [
+              {
+                path: "C:/Users/Admin/.gemini/bin/agy.exe",
+                source: "desktop",
+                is_path_default: true,
+              },
+              {
+                path: "C:/Users/Admin/AppData/Local/agy/bin/agy.exe",
+                source: "native",
+                is_path_default: false,
+              },
+            ],
+            is_wsl: false,
+          };
+        }
+        if (tool === "copilot") {
+          return {
+            tool,
+            installs: [
+              {
+                path: "C:/Users/Admin/AppData/Local/GitHubCopilotCLI/copilot.exe",
+                source: "native",
+                is_path_default: true,
+              },
+            ],
+            is_wsl: false,
+          };
+        }
+        return {
+          tool,
+          installs: [
+            {
+              path: `/usr/local/bin/${tool}`,
+              source: "npm",
+              is_path_default: true,
+            },
+          ],
+          is_wsl: false,
+        };
+      }),
+    );
+
+    await renderApps();
+
+    const opencodeRow = card("OpenCode");
+    expect(opencodeRow.getByText("npm")).toBeInTheDocument();
+    const opencodeToggle = opencodeRow.getByRole("button", {
+      name: /appsPage\.otherInstalls/,
+    });
+    expect(opencodeToggle).toHaveClass("text-fg-2");
+    expect(opencodeToggle).not.toHaveClass("text-warning-text");
+
+    await userEvent.click(opencodeToggle);
+    expect(opencodeRow.getByText("npm (nvm)")).toBeInTheDocument();
+    expect(
+      opencodeRow.getByText("appsPage.sourceStandalone"),
+    ).toBeInTheDocument();
+    expect(opencodeRow.getByText("appsPage.sourceSystem")).toBeInTheDocument();
+    const opencodeListTitle = opencodeRow.getByText("appsPage.installsFound");
+    expect(opencodeListTitle).toHaveClass("text-fg-2");
+    expect(opencodeListTitle).not.toHaveClass("text-warning-text");
+
+    const agyRow = card("Antigravity CLI");
+    expect(agyRow.getByText("Antigravity Desktop")).toBeInTheDocument();
+    await userEvent.click(
+      agyRow.getByRole("button", { name: /appsPage\.otherInstalls/ }),
+    );
+    expect(agyRow.getAllByText("Antigravity Desktop").length).toBeGreaterThanOrEqual(
+      2,
+    );
+    expect(agyRow.getByText("appsPage.sourceStandalone")).toBeInTheDocument();
+
+    expect(
+      card("GitHub Copilot CLI").getByText("appsPage.sourceStandalone"),
+    ).toBeInTheDocument();
+  });
+
   it("reuses an in-flight background tool check without duplicate probes and renders completed cards immediately", async () => {
     const getVersions = mocks.getToolVersions.getMockImplementation()!;
     const codexReady = deferred<void>();

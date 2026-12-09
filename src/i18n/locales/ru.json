@@ -4583,6 +4583,9 @@
     "toolQueued": "В очереди, ждёт завершения другого приложения",
     "toolElapsed": "Прошло {{time}}",
     "installsFound": "Найдено установок: {{count}}",
+    "sourceStandalone": "Отдельная установка",
+    "sourceDesktop": "Десктоп",
+    "sourceSystem": "Система",
     "wslFlag": "Флаг",
     "installHint": {
       "claude": "Устанавливается официальным скриптом, при неудаче — через npm",

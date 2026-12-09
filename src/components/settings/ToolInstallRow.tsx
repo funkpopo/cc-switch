@@ -1,8 +1,13 @@
 import { useTranslation } from "react-i18next";
+import { cn } from "@/lib/utils";
 import type {
   ToolInstallation,
   ToolInstallationPath,
 } from "@/lib/api/settings";
+import {
+  formatInstallSourceLabel,
+  installSourceBadgeTone,
+} from "./toolInstallSource";
 
 /**
  * 单处工具安装的信息行：来源徽章 + 路径 + 版本（或「无法运行」）+「默认」标记。
@@ -12,16 +17,27 @@ import type {
  */
 export function ToolInstallRow({
   inst,
+  tool,
 }: {
   inst: ToolInstallation | ToolInstallationPath;
+  tool?: string;
 }) {
   const { t } = useTranslation();
   // `"runnable" in inst` 兼作判别器：诊断结果带它，概览条目没有。
   const notRunnable = "runnable" in inst && !inst.runnable;
+  const sourceLabel =
+    formatInstallSourceLabel(inst.source, t, { tool, variant: "badge" }) ??
+    inst.source;
   return (
     <div className="flex items-center gap-1.5 text-badge">
-      <span className="shrink-0 rounded bg-surface px-1 py-0.5 font-mono text-fg-2">
-        {inst.source}
+      <span
+        className={cn(
+          "shrink-0 rounded px-1 py-0.5 font-mono",
+          installSourceBadgeTone(inst.source),
+        )}
+        title={inst.source}
+      >
+        {sourceLabel}
       </span>
       <span
         className="min-w-0 flex-1 truncate font-mono text-fg-2"

@@ -83,21 +83,23 @@ fn push_env_child_dir(
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn extend_existing_child_search_paths(
+fn extend_nvm_windows_child_search_paths(
     paths: &mut IndexSet<std::path::PathBuf>,
-    base: &Path,
-    suffix: Option<&str>,
+    nvm_home: &Path,
 ) {
-    if !base.exists() {
+    if !nvm_home.exists() {
         return;
     }
 
-    if let Ok(entries) = std::fs::read_dir(base) {
+    if let Ok(entries) = std::fs::read_dir(nvm_home) {
         for entry in entries.flatten() {
-            let path = match suffix {
-                Some(suffix) => entry.path().join(suffix),
-                None => entry.path(),
-            };
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Skip NVM v2 internal directories (`.shim`, `.cache`, `installs` container).
+            if name.starts_with('.') || name.eq_ignore_ascii_case("installs") {
+                continue;
+            }
             if path.exists() {
                 push_unique_path(paths, path);
             }
@@ -116,13 +118,13 @@ fn extend_windows_cli_manager_search_paths(paths: &mut IndexSet<std::path::PathB
     if let Some(nvm_home) = std::env::var_os("NVM_HOME") {
         let nvm_home = std::path::PathBuf::from(nvm_home);
         push_unique_path(paths, nvm_home.clone());
-        extend_existing_child_search_paths(paths, &nvm_home, None);
+        extend_nvm_windows_child_search_paths(paths, &nvm_home);
     }
 
     if let Some(appdata) = dirs::data_dir() {
         let nvm_home = appdata.join("nvm");
         push_unique_path(paths, nvm_home.clone());
-        extend_existing_child_search_paths(paths, &nvm_home, None);
+        extend_nvm_windows_child_search_paths(paths, &nvm_home);
     }
 
     if !home.as_os_str().is_empty() {
@@ -456,7 +458,12 @@ fn expand_env_chars_with_lookup(
 pub(crate) fn locate_cli_for_terminal(tool: &str) -> Option<std::path::PathBuf> {
     let mut shim = None;
     for dir in build_tool_search_paths(tool) {
-        let in_shims = dir.file_name().is_some_and(|name| name == "shims");
+        let in_shims = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("shims") || name.eq_ignore_ascii_case(".shim")
+            });
         for candidate in tool_executable_candidates(tool, &dir) {
             if !is_launchable_file(&candidate) {
                 continue;
@@ -829,6 +836,82 @@ fn windows_preferred_tool_executable(tool: &str, path: &Path) -> Option<std::pat
     )
 }
 
+fn normalized_path_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn nvm_windows_shim_root(path: &Path) -> Option<std::path::PathBuf> {
+    let parent = path.parent()?;
+    if !parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(".shim"))
+    {
+        return None;
+    }
+    let root = parent.parent()?;
+    let is_nvm_dir = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("nvm"))
+        || root.join("installs").is_dir();
+    is_nvm_dir.then(|| root.to_path_buf())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_under_root_excluding_shim(path: &Path, root: &Path) -> bool {
+    let path_norm = normalized_path_lower(path);
+    let root_norm = normalized_path_lower(root);
+    let under_root = path_norm.starts_with(&format!("{root_norm}/"));
+    let under_shim = path_norm.starts_with(&format!("{root_norm}/.shim/"));
+    under_root && !under_shim
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn scoop_shim_target(candidate: &Path) -> Option<std::path::PathBuf> {
+    let in_shims = candidate
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("shims"));
+    if !in_shims {
+        return None;
+    }
+    let shim_file = candidate.with_extension("shim");
+    let meta = shim_file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let content = std::fs::read_to_string(&shim_file).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("path") {
+            let unquoted = value.trim().trim_matches('"').trim();
+            if unquoted.is_empty() {
+                return None;
+            }
+            let target = std::path::PathBuf::from(unquoted);
+            return target.is_file().then_some(target);
+        }
+    }
+    None
+}
+
 /// `where` 在同一目录里按文件名顺序列出（`hermes.cmd` 排在 `hermes.exe` 前），不按
 /// PATHEXT；命令行实际执行的是 PATHEXT 靠前的那个，所以先换成遮住它的同目录兄弟，
 /// 兄弟不可探测时再退回 `where` 给的这一行（#9931）。
@@ -838,18 +921,31 @@ fn windows_preferred_path_default(
     raw: &str,
     pathext: Option<&str>,
 ) -> Option<std::path::PathBuf> {
-    raw.lines()
+    let candidates: Vec<std::path::PathBuf> = raw
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .filter(|line| {
             !is_windows_app_execution_alias_dir(Path::new(line).parent().unwrap_or(Path::new("")))
         })
-        .find_map(|line| {
+        .filter_map(|line| {
             let path = Path::new(line);
             pathext_shadowing_sibling(path, pathext)
                 .and_then(|sibling| windows_preferred_tool_executable(tool, &sibling))
                 .or_else(|| windows_preferred_tool_executable(tool, path))
         })
+        .collect();
+    let first = candidates.first()?.clone();
+    if let Some(nvm_root) = nvm_windows_shim_root(&first) {
+        if let Some(real_install) = candidates
+            .iter()
+            .skip(1)
+            .find(|candidate| is_under_root_excluding_shim(candidate, &nvm_root))
+        {
+            return Some(real_install.clone());
+        }
+    }
+    Some(first)
 }
 
 #[cfg(target_os = "windows")]
@@ -1081,7 +1177,7 @@ pub(super) fn infer_install_source(path: &Path) -> &'static str {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    if s.contains("/.nvm/") {
+    if s.contains("/.nvm/") || s.contains("/nvm/") {
         "nvm"
     } else if s.contains("/homebrew/") || s.contains("/cellar/") || s.contains("/caskroom/") {
         "homebrew"
@@ -1106,6 +1202,11 @@ pub(super) fn infer_install_source(path: &Path) -> &'static str {
         || s.contains("/site-packages/")
     {
         "pip"
+    } else if s.contains("/.npm-global/")
+        || s.contains("/appdata/roaming/npm/")
+        || s.contains("/program files/nodejs/")
+    {
+        "npm"
     } else {
         "system"
     }
@@ -1151,13 +1252,87 @@ fn is_opencode_desktop_sidecar(path: &Path) -> bool {
             .is_some_and(|root| root.join("opencode.exe").is_file())
 }
 
-/// 安装来源，在 [`infer_install_source_for_install`] 之上认出 OpenCode Desktop 自带的命令行。
-fn infer_install_source_for_tool(tool: &str, launcher: &Path, real: &Path) -> &'static str {
-    if tool == "opencode" && is_opencode_desktop_sidecar(launcher) {
-        "desktop"
-    } else {
-        infer_install_source_for_install(launcher, real)
+fn is_agy_desktop_bundled(launcher: &Path, real: &Path) -> bool {
+    [launcher, real].into_iter().any(|path| {
+        let norm = normalized_path_lower(path);
+        norm.ends_with("/.gemini/bin/agy") || norm.ends_with("/.gemini/bin/agy.exe")
+    })
+}
+
+fn is_npm_global_install(launcher: &Path, real: &Path) -> bool {
+    if normalized_path_lower(real).contains("/node_modules/") {
+        return true;
     }
+    let is_win_script = launcher
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    is_win_script
+        && launcher
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 8192)
+        && std::fs::read_to_string(launcher).is_ok_and(|content| {
+            content
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                .contains("node_modules/")
+        })
+}
+
+fn is_standalone_native_install(tool: &str, launcher: &Path, real: &Path) -> bool {
+    [launcher, real].into_iter().any(|path| {
+        let norm = normalized_path_lower(path);
+        match tool {
+            "opencode" => {
+                norm.ends_with("/.opencode/bin/opencode")
+                    || norm.ends_with("/.opencode/bin/opencode.exe")
+            }
+            "copilot" => norm.contains("/githubcopilotcli/"),
+            "agy" => norm.ends_with("/.local/bin/agy") || norm.ends_with("/agy/bin/agy.exe"),
+            "claude" => {
+                norm.contains("/.local/share/claude/versions/")
+                    || norm.contains("/programs/claude/")
+                    || norm.ends_with("/.local/bin/claude")
+                    || norm.ends_with("/.local/bin/claude.exe")
+            }
+            "codex" => {
+                norm.contains("/packages/standalone/releases/")
+                    || norm.contains("/programs/openai/codex/")
+            }
+            "grok" => norm.contains("/.grok/bin/") || norm.contains("/.grok/downloads/"),
+            "mcode" => norm.contains("/.minimax-code/"),
+            "kimi" => norm.contains("/.kimi-code/bin/"),
+            "omp" => norm.ends_with("/.local/bin/omp") || norm.ends_with("/omp/omp.exe"),
+            "qoder" | "qodercn" => norm.contains("/.qoder/bin/") || norm.contains("/.qoder-cn/bin/"),
+            "pi" => norm.contains("/.pi/agent/bin/"),
+            "hermes" => {
+                norm.ends_with("/.local/bin/hermes")
+                    || norm.ends_with("/.local/bin/hermes.exe")
+                    || norm.contains("/.hermes/")
+            }
+            _ => false,
+        }
+    })
+}
+
+/// 安装来源，在 [`infer_install_source_for_install`] 之上认出桌面端内置、npm 全局及官方独立安装。
+fn infer_install_source_for_tool(tool: &str, launcher: &Path, real: &Path) -> &'static str {
+    if (tool == "opencode" && is_opencode_desktop_sidecar(launcher))
+        || (tool == "agy" && is_agy_desktop_bundled(launcher, real))
+    {
+        return "desktop";
+    }
+    let base = infer_install_source_for_install(launcher, real);
+    if base != "system" {
+        return base;
+    }
+    if is_npm_global_install(launcher, real) {
+        return "npm";
+    }
+    if is_standalone_native_install(tool, launcher, real) {
+        return "native";
+    }
+    "system"
 }
 
 /// 从 shell 输出里挑出第一个绝对路径行（trim 后以 `/` 开头），跳过交互式登录 shell
@@ -1578,12 +1753,92 @@ pub(super) fn locate_tool_installations(
         }
     }
 
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut effective_path_dirs: Vec<std::path::PathBuf> = effective_path_os()
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    #[cfg(not(target_os = "windows"))]
+    if let Some(login_path) = cached_login_shell_env().and_then(|env| env.path.as_deref()) {
+        effective_path_dirs.extend(std::env::split_paths(login_path));
+    }
+    dedup_and_prune_located_installs(&mut installs, &mut path_default, &effective_path_dirs);
+
     for install in &mut installs {
         install.is_path_default = path_default.as_ref() == Some(&install.real);
     }
     // PATH 默认那处排最前，UI 一眼看到"命令行默认用的是哪处"。
     installs.sort_by_key(|i| std::cmp::Reverse(i.is_path_default));
     (installs, path_default)
+}
+
+fn dedup_and_prune_located_installs(
+    installs: &mut Vec<LocatedInstall>,
+    path_default: &mut Option<std::path::PathBuf>,
+    effective_path_dirs: &[std::path::PathBuf],
+) {
+    // Rule A (Windows NVM v2): collapse `.shim` wrapper when a real install exists under the same nvm root.
+    #[cfg(any(target_os = "windows", test))]
+    {
+        let mut drop_indices = vec![false; installs.len()];
+        for (i, inst) in installs.iter().enumerate() {
+            let Some(nvm_root) = nvm_windows_shim_root(&inst.path) else {
+                continue;
+            };
+            if let Some(real_inst) = installs.iter().enumerate().find_map(|(j, candidate)| {
+                (j != i
+                    && nvm_windows_shim_root(&candidate.path).is_none()
+                    && (is_under_root_excluding_shim(&candidate.path, &nvm_root)
+                        || is_under_root_excluding_shim(&candidate.real, &nvm_root)))
+                .then_some(candidate)
+            }) {
+                if path_default.as_ref() == Some(&inst.real) {
+                    *path_default = Some(real_inst.real.clone());
+                }
+                drop_indices[i] = true;
+            }
+        }
+        if drop_indices.iter().any(|&drop| drop) {
+            let mut idx = 0;
+            installs.retain(|_| {
+                let keep = !drop_indices[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+
+    // Rule B: prune inactive version-manager Node copies (`nvm`, `mise`, `fnm`) when an active one exists.
+    let mut active_path_dirs: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(effective_path_dirs.len() * 2);
+    for dir in effective_path_dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        active_path_dirs.insert(normalized_path_lower(dir));
+        if let Ok(canon) = std::fs::canonicalize(dir) {
+            active_path_dirs.insert(normalized_path_lower(&canon));
+        }
+    }
+    let install_dir_on_path = |inst: &LocatedInstall| {
+        inst.path
+            .parent()
+            .is_some_and(|p| active_path_dirs.contains(&normalized_path_lower(p)))
+            || inst
+                .real
+                .parent()
+                .is_some_and(|p| active_path_dirs.contains(&normalized_path_lower(p)))
+    };
+    let is_active = |inst: &LocatedInstall| {
+        path_default.as_ref() == Some(&inst.real) || install_dir_on_path(inst)
+    };
+    for manager in ["nvm", "mise", "fnm"] {
+        if installs
+            .iter()
+            .any(|inst| inst.source == manager && is_active(inst))
+        {
+            installs.retain(|inst| inst.source != manager || is_active(inst));
+        }
+    }
 }
 
 /// 枚举工具在系统中的所有安装（不短路），并对每个去重后的真实可执行文件都跑一次
@@ -1717,10 +1972,17 @@ fn resolve_mise_shim_install(
     _tool: &str,
     tool_path: std::path::PathBuf,
     real: std::path::PathBuf,
-    _path_default: &mut Option<std::path::PathBuf>,
+    path_default: &mut Option<std::path::PathBuf>,
     _deadline: Option<CommandDeadline>,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
-    (tool_path, real)
+    let Some(target) = scoop_shim_target(&tool_path) else {
+        return (tool_path, real);
+    };
+    let target_real = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    if path_default.as_ref() == Some(&real) {
+        *path_default = Some(target_real.clone());
+    }
+    (target, target_real)
 }
 /// 从枚举结果里取"命令行实际命中的那处"：优先 `is_path_default`；否则（解析不到
 /// PATH 默认、但只有一处）取唯一那处；多处且无默认标记 → None（无从锚定）。

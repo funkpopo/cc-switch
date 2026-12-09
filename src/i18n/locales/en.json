@@ -4585,6 +4585,9 @@
     "toolQueued": "Queued, waiting for another app to finish",
     "toolElapsed": "{{time}} elapsed",
     "installsFound": "{{count}} installs found",
+    "sourceStandalone": "Standalone",
+    "sourceDesktop": "Desktop",
+    "sourceSystem": "System",
     "wslFlag": "Flag",
     "installHint": {
       "claude": "Installs with the official script, falls back to npm",

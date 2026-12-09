@@ -355,7 +355,7 @@ fn node_package_uninstall_command(tool: &str, inst: &ToolInstallation) -> Option
     // formulae and shims, an independently verified npm layout is still valid.
     if !matches!(
         inst.source.as_str(),
-        "system" | "nvm" | "fnm" | "homebrew" | "mise"
+        "system" | "npm" | "nvm" | "fnm" | "homebrew" | "mise"
     ) {
         return None;
     }
@@ -434,7 +434,7 @@ fn qoder_native_bin_dir(tool: &str, real: &Path) -> Option<PathBuf> {
 }
 
 fn known_native_install(tool: &str, inst: &ToolInstallation) -> bool {
-    if inst.source != "system" {
+    if !matches!(inst.source.as_str(), "system" | "native") {
         return false;
     }
     let real = inst.real.to_string_lossy();

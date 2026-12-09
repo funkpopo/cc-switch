@@ -4511,6 +4511,9 @@
     "toolQueued": "Sırada, başka bir uygulamanın bitmesi bekleniyor",
     "toolElapsed": "{{time}} geçti",
     "installsFound": "{{count}} kurulum bulundu",
+    "sourceStandalone": "Bağımsız",
+    "sourceDesktop": "Masaüstü",
+    "sourceSystem": "Sistem",
     "wslFlag": "Bayrak",
     "installHint": {
       "claude": "Resmi komut dosyasıyla yüklenir, npm'ye geri döner",

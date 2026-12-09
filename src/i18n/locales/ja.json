@@ -4585,6 +4585,9 @@
     "toolQueued": "順番待ち中（前のアプリの完了待ち）",
     "toolElapsed": "経過 {{time}}",
     "installsFound": "{{count}} 件のインストールを検出",
+    "sourceStandalone": "スタンドアロン",
+    "sourceDesktop": "デスクトップ",
+    "sourceSystem": "システム",
     "wslFlag": "フラグ",
     "installHint": {
       "claude": "公式インストールスクリプトで入れ、失敗したら npm を使います",

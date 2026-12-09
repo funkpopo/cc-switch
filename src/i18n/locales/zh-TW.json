@@ -4585,6 +4585,9 @@
     "toolQueued": "排隊中，等前一個應用完成",
     "toolElapsed": "已用 {{time}}",
     "installsFound": "偵測到 {{count}} 處安裝",
+    "sourceStandalone": "獨立安裝",
+    "sourceDesktop": "桌面端",
+    "sourceSystem": "系統",
     "wslFlag": "旗標",
     "installHint": {
       "claude": "安裝時執行官方安裝腳本，失敗時改用 npm",

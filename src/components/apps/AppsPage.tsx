@@ -91,6 +91,7 @@ import {
 } from "@/components/shell/AppGlyph";
 import { ToolUpgradeConfirmDialog } from "@/components/settings/ToolUpgradeConfirmDialog";
 import { ToolInstallRow } from "@/components/settings/ToolInstallRow";
+import { formatInstallSourceLabel } from "@/components/settings/toolInstallSource";
 import { ToolErrorMessage } from "@/components/settings/ToolErrorMessage";
 import { ToolUninstallConfirmDialog } from "./ToolUninstallConfirmDialog";
 import { ManualUninstallDialog } from "./ManualUninstallDialog";
@@ -107,20 +108,6 @@ import {
   type ToolLifecycleAction,
   type ToolName,
 } from "./useToolManagement";
-
-/** 安装来源的显示名：只标认得出的，认不出（system）就不标，免得标错。 */
-const SOURCE_LABEL: Record<string, string> = {
-  homebrew: "Homebrew",
-  nvm: "npm",
-  volta: "npm",
-  fnm: "npm",
-  mise: "npm",
-  bun: "bun",
-  pnpm: "pnpm",
-  scoop: "Scoop",
-  pip: "pip",
-  desktop: "OpenCode Desktop",
-};
 
 // WorkBuddy 是桌面应用、自己负责更新，这里和 Claude Desktop 一样只管侧栏显示
 type Row =
@@ -918,6 +905,7 @@ function ToolRow({
   const otherInstalls = (report?.installs.length ?? 0) - 1;
   // 「诊断安装冲突」的结果优先（升级后会重新诊断），否则用打开页面时探测到的安装分布
   const installs = tools.toolDiagnostics[tool] ?? report?.installs;
+  const hasConflict = Boolean(tools.toolDiagnostics[tool]);
 
   const isVersionLoading =
     Boolean(tools.loadingTools[tool]) ||
@@ -942,7 +930,10 @@ function ToolRow({
           ? "update"
           : null);
   const sourceLabel = defaultInstall
-    ? SOURCE_LABEL[defaultInstall.source]
+    ? formatInstallSourceLabel(defaultInstall.source, t, {
+        tool,
+        variant: "pill",
+      })
     : undefined;
   const envBadge =
     info?.env_type === "wsl" && ENV_BADGE_CONFIG.wsl
@@ -1026,7 +1017,10 @@ function ToolRow({
           type="button"
           onClick={onToggleExpanded}
           aria-expanded={expanded}
-          className="inline-flex shrink-0 items-center gap-0.5 font-medium text-warning-text hover:underline"
+          className={cn(
+            "inline-flex shrink-0 items-center gap-0.5 font-medium hover:underline",
+            hasConflict ? "text-warning-text" : "text-fg-2",
+          )}
         >
           {t("appsPage.otherInstalls", { count: otherInstalls })}
           <ChevronDown
@@ -1117,14 +1111,26 @@ function ToolRow({
 
   const conflictList =
     expanded && installs && installs.length > 1 ? (
-      <div className="space-y-1.5 rounded-control bg-warning-soft p-2.5">
-        <div className="text-caption font-medium text-warning-text">
+      <div
+        className={cn(
+          "space-y-1.5 rounded-control p-2.5",
+          hasConflict
+            ? "bg-warning-soft"
+            : "border border-border/60 bg-subtle",
+        )}
+      >
+        <div
+          className={cn(
+            "text-caption font-medium",
+            hasConflict ? "text-warning-text" : "text-fg-2",
+          )}
+        >
           {t("appsPage.installsFound", { count: installs.length })}
         </div>
         <ul className="space-y-1">
           {installs.map((install) => (
             <li key={install.path}>
-              <ToolInstallRow inst={install} />
+              <ToolInstallRow inst={install} tool={tool} />
             </li>
           ))}
         </ul>

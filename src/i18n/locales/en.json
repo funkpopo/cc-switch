@@ -478,6 +478,31 @@
       "description": "Manage OAuth subscriptions injected by the routing service (GitHub Copilot, ChatGPT, and xAI — used as providers in Routing mode, except Codex's official-login binding), official multi-account switching for Claude, Kimi Code, Antigravity, WorkBuddy, CodeBuddy, and Qoder (for the edition selected on the Apps page), as well as official sign-in for DeepSeek Harness (single account).",
       "beta": "Beta"
     },
+    "lanCompanion": {
+      "title": "Connect Mobile",
+      "enable": "Allow mobile connection",
+      "running": "Running",
+      "stopped": "Stopped",
+      "description": "View account quotas and usage stats on your phone over the same Wi-Fi / LAN (read-only).",
+      "loading": "Loading…",
+      "deviceName": "Computer name",
+      "port": "Port",
+      "invalidPort": "Port must be between 1024 and 65535",
+      "saved": "Saved",
+      "lanAddresses": "Local IP:",
+      "pairingTitle": "Pair phone",
+      "startPairing": "Get pairing code",
+      "refreshPin": "Refresh code",
+      "closePairing": "Close",
+      "pinHint": "Scan the QR code or enter this 6-digit code on your phone (expires in {{time}}).",
+      "copyLink": "Copy link",
+      "qrLabel": "Pairing QR code",
+      "pairingIdle": "Click \"Get pairing code\" to connect your phone via QR code or 6-digit PIN.",
+      "trustedDevices": "Connected phones",
+      "noDevices": "No paired phones yet.",
+      "lastSeen": "Last active: {{time}}",
+      "revoke": "Remove"
+    },
     "advanced": {
       "failover": {
         "title": "Auto Failover"

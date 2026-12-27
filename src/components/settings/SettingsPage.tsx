@@ -39,6 +39,7 @@ import { AboutSection } from "@/components/settings/AboutSection";
 import { RoutingSection } from "@/components/settings/sections/RoutingSection";
 import { PrivacyFilterConfigPanel } from "@/components/settings/PrivacyFilterConfigPanel";
 import { GlobalProxySettings } from "@/components/settings/GlobalProxySettings";
+import { LanCompanionSection } from "@/components/settings/LanCompanionSection";
 import { IpDiagnostics } from "@/components/settings/IpDiagnostics";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { GeneralSection } from "@/components/settings/sections/GeneralSection";
@@ -556,6 +557,24 @@ export function SettingsPage({
             >
               <div className="rounded-panel border border-border bg-surface p-5">
                 <GlobalProxySettings />
+              </div>
+            </SettingsBlock>
+            <SettingsBlock
+              title={t("settings.lanCompanion.title", {
+                defaultValue: "连接手机端",
+              })}
+              help={{
+                title: t("settings.lanCompanion.title", {
+                  defaultValue: "连接手机端",
+                }),
+                body: t("settings.lanCompanion.description", {
+                  defaultValue:
+                    "在同一局域网下，用手机查看账号额度与用量统计（只读）。",
+                }),
+              }}
+            >
+              <div className="rounded-panel border border-border bg-surface p-5">
+                <LanCompanionSection />
               </div>
             </SettingsBlock>
             <IpDiagnostics />

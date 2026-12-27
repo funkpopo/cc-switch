@@ -216,13 +216,19 @@ async fn account_status(app: QoderEdition) -> Result<QoderAuthStatus, String> {
     Ok(status)
 }
 
-#[tauri::command]
-pub async fn get_qoder_auth_status(
-    state: State<'_, QoderAuthState>,
+pub(crate) async fn get_qoder_status_readonly(
+    state: &QoderAuthState,
 ) -> Result<QoderAuthStatus, String> {
     let app = qoder_config::current_edition();
     let _guard = state.accounts.lock().await;
     account_status(app).await
+}
+
+#[tauri::command]
+pub async fn get_qoder_auth_status(
+    state: State<'_, QoderAuthState>,
+) -> Result<QoderAuthStatus, String> {
+    get_qoder_status_readonly(&state).await
 }
 
 #[tauri::command]

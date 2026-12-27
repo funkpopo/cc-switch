@@ -34,6 +34,7 @@ mod init_status;
 mod jsonc_document;
 mod kimi_config;
 mod kimi_session;
+pub mod lan_companion;
 mod lightweight;
 #[cfg(target_os = "linux")]
 mod linux_fix;
@@ -1353,6 +1354,16 @@ pub fn run() {
             app.manage(services::kimi_oauth::KimiOAuthManager::default());
             app.manage(commands::QoderAuthState::default());
 
+            // 局域网移动伴侣服务（默认关闭，开启后在局域网提供只读额度/用量查询与配对）
+            {
+                let lan_manager = lan_companion::LanCompanionManager::default();
+                lan_manager.bind_app_handle(app.handle().clone());
+                app.manage(lan_manager.clone());
+                tauri::async_runtime::spawn(async move {
+                    lan_manager.start_if_enabled().await;
+                });
+            }
+
             // 初始化 SkillService
             let skill_service = SkillService::new();
             app.manage(commands::skill::SkillServiceState(Arc::new(skill_service)));
@@ -2098,6 +2109,12 @@ pub fn run() {
             commands::read_omo_slim_local_file,
             commands::get_current_omo_slim_provider_id,
             commands::disable_current_omo_slim,
+            // LAN companion commands
+            commands::lan_companion_get_state,
+            commands::lan_companion_update_config,
+            commands::lan_companion_start_pairing,
+            commands::lan_companion_cancel_pairing,
+            commands::lan_companion_revoke_device,
             // Workspace files (OpenClaw)
             commands::read_workspace_file,
             commands::write_workspace_file,

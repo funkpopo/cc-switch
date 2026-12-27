@@ -478,6 +478,31 @@
       "description": "管理用于路由注入的 OAuth 订阅账号（GitHub Copilot、ChatGPT、xAI，相关供应商需在路由模式下使用，Codex 官方登录绑定除外），Claude、Kimi Code、Antigravity、WorkBuddy、CodeBuddy 与 Qoder 的官方多账号切换（Qoder 管理的是「应用」页所选的版本），以及 DeepSeek Harness 的官方登录（单账号）。",
       "beta": "Beta"
     },
+    "lanCompanion": {
+      "title": "连接手机端",
+      "enable": "开启手机连接",
+      "running": "运行中",
+      "stopped": "未运行",
+      "description": "在同一局域网下，用手机查看账号额度与用量统计（只读）。",
+      "loading": "正在加载…",
+      "deviceName": "本机名称",
+      "port": "端口",
+      "invalidPort": "端口号需在 1024–65535 之间",
+      "saved": "已保存",
+      "lanAddresses": "本机地址：",
+      "pairingTitle": "配对手机",
+      "startPairing": "获取配对码",
+      "refreshPin": "刷新配对码",
+      "closePairing": "关闭",
+      "pinHint": "用手机扫码或输入 6 位配对码（{{time}} 后失效）",
+      "copyLink": "复制连接链接",
+      "qrLabel": "手机配对二维码",
+      "pairingIdle": "点击「获取配对码」，用手机扫码或输入数字码即可连接。",
+      "trustedDevices": "已连接手机",
+      "noDevices": "暂未配对手机",
+      "lastSeen": "最近活跃：{{time}}",
+      "revoke": "移除"
+    },
     "advanced": {
       "failover": {
         "title": "自动故障转移"

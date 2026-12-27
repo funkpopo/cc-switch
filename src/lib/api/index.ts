@@ -12,6 +12,10 @@ export { openclawApi } from "./openclaw";
 export { sessionsApi } from "./sessions";
 export * as authApi from "./auth";
 export * as copilotApi from "./copilot";
+export {
+  lanCompanionApi,
+  LAN_COMPANION_CHANGED_EVENT,
+} from "./lanCompanion";
 export type { ProviderSwitchEvent } from "./providers";
 export type { Prompt } from "./prompts";
 export type { GitHubAccount } from "./copilot";

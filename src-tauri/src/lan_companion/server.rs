@@ -75,6 +75,7 @@ pub fn build_router(manager: LanCompanionManager) -> Router {
         .route("/api/v1/info", get(handle_info))
         .route("/api/v1/auth/overview", get(routes_auth::get_auth_overview))
         .route("/api/v1/auth/refresh", post(routes_auth::post_auth_refresh))
+        .route("/api/v1/auth/avatar", get(routes_auth::get_auth_avatar))
         .route(
             "/api/v1/usage/overview",
             get(routes_usage::get_usage_overview),

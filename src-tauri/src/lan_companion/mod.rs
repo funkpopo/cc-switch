@@ -22,7 +22,7 @@ use tokio::sync::{broadcast, RwLock};
 
 use config::{load_config, local_lan_ipv4s, now_millis, save_config, LanCompanionConfig};
 use pairing::{PairingSession, PairingSessionView, PinVerifyError};
-use routes_auth::CachedQuotaEntry;
+use routes_auth::{CachedAvatar, CachedQuotaEntry};
 use server::{PairRequest, PairResponse, PingResponse, ServerHandle};
 
 pub const EVENT_UI_CHANGED: &str = "lan-companion-changed";
@@ -92,6 +92,7 @@ struct Inner {
     bind_error: RwLock<Option<String>>,
     app_handle: StdRwLock<Option<AppHandle>>,
     quota_cache: StdRwLock<HashMap<(String, String), CachedQuotaEntry>>,
+    avatar_cache: StdRwLock<HashMap<String, CachedAvatar>>,
     refreshing: AtomicBool,
 }
 
@@ -126,6 +127,7 @@ impl LanCompanionManager {
                 bind_error: RwLock::new(None),
                 app_handle: StdRwLock::new(None),
                 quota_cache: StdRwLock::new(HashMap::new()),
+                avatar_cache: StdRwLock::new(HashMap::new()),
                 refreshing: AtomicBool::new(false),
             }),
         }
@@ -177,6 +179,45 @@ impl LanCompanionManager {
     fn put_cached_quota(&self, target: &str, account_id: &str, entry: CachedQuotaEntry) {
         if let Ok(mut m) = self.inner.quota_cache.write() {
             m.insert((target.to_string(), account_id.to_string()), entry);
+        }
+    }
+
+    pub(crate) fn get_cached_avatar(&self, url: &str) -> Option<CachedAvatar> {
+        let now = std::time::Instant::now();
+        {
+            let m = self.inner.avatar_cache.read().ok()?;
+            if let Some(entry) = m.get(url) {
+                if now.duration_since(entry.updated_at) < routes_auth::AVATAR_CACHE_TTL {
+                    return Some(entry.clone());
+                }
+            } else {
+                return None;
+            }
+        }
+        if let Ok(mut m) = self.inner.avatar_cache.write() {
+            if m.get(url)
+                .is_some_and(|e| now.duration_since(e.updated_at) >= routes_auth::AVATAR_CACHE_TTL)
+            {
+                m.remove(url);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn put_cached_avatar(&self, url: String, entry: CachedAvatar) {
+        if let Ok(mut m) = self.inner.avatar_cache.write() {
+            let now = std::time::Instant::now();
+            m.retain(|_, v| now.duration_since(v.updated_at) < routes_auth::AVATAR_CACHE_TTL);
+            if m.len() >= 64 && !m.contains_key(&url) {
+                if let Some(oldest_key) = m
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    m.remove(&oldest_key);
+                }
+            }
+            m.insert(url, entry);
         }
     }
 

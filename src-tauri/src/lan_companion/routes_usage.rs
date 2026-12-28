@@ -6,14 +6,15 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tauri::Manager;
 
+use crate::app_config::AppType;
 use crate::database::Database;
 use crate::services::usage_stats::{
     DailyStats, LogFilters, ModelStats, ProviderStats, UsageSummary, UsageSummaryByApp,
 };
-use crate::settings::get_settings;
+use crate::settings::{get_settings, AppSettings};
 use crate::store::AppState;
 
 use super::config::now_millis;
@@ -56,6 +57,8 @@ pub struct LanUsageOverview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exchange_rates: Option<BTreeMap<String, f64>>,
     pub summary: UsageSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_apps: Vec<String>,
     pub by_app: Vec<UsageSummaryByApp>,
     pub trends: Vec<DailyStats>,
     pub providers: Vec<ProviderStats>,
@@ -112,6 +115,57 @@ pub fn aggregate_summaries(items: &[UsageSummary]) -> UsageSummary {
     }
 }
 
+/// Returns ordered visible app IDs matching desktop `UsageDashboard.tsx` (`KNOWN_APP_TYPES`).
+/// `claude-desktop` folds into `claude` and takes the earlier rank when visible.
+pub fn ordered_visible_usage_apps(settings: &AppSettings) -> Vec<String> {
+    const CANDIDATES: [AppType; 17] = [
+        AppType::Claude,
+        AppType::Codex,
+        AppType::Gemini,
+        AppType::GrokBuild,
+        AppType::OpenCode,
+        AppType::Pi,
+        AppType::Mcode,
+        AppType::Kimi,
+        AppType::Dsh,
+        AppType::Agy,
+        AppType::Omp,
+        AppType::Copilot,
+        AppType::WorkBuddy,
+        AppType::Codebuddy,
+        AppType::ZCode,
+        AppType::Qoder,
+        AppType::StepCode,
+    ];
+    let visible = settings.visible_apps.clone().unwrap_or_default();
+    let ordered = AppType::ordered(settings.app_order.as_deref());
+    let rank: HashMap<AppType, usize> = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| (a, i))
+        .collect();
+
+    let mut items: Vec<(usize, usize, String)> = CANDIDATES
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, app)| {
+            let source_apps: &[AppType] = if app == AppType::Claude {
+                &[AppType::Claude, AppType::ClaudeDesktop]
+            } else {
+                std::slice::from_ref(&app)
+            };
+            let min_rank = source_apps
+                .iter()
+                .filter(|id| visible.is_visible(id))
+                .map(|id| rank.get(id).copied().unwrap_or(usize::MAX))
+                .min()?;
+            Some((min_rank, idx, app.as_str().to_string()))
+        })
+        .collect();
+    items.sort_by_key(|(r, idx, _)| (*r, *idx));
+    items.into_iter().map(|(_, _, id)| id).collect()
+}
+
 pub fn query_usage_overview_blocking(
     db: &Database,
     start_date: Option<i64>,
@@ -119,6 +173,7 @@ pub fn query_usage_overview_blocking(
     app_type: Option<&str>,
 ) -> Result<LanUsageOverview, String> {
     let settings = get_settings();
+    let visible_apps = ordered_visible_usage_apps(&settings);
     let usage_display = settings.usage_display.unwrap_or_default();
     let currency = usage_display
         .currency
@@ -208,6 +263,7 @@ pub fn query_usage_overview_blocking(
         currency,
         exchange_rates,
         summary,
+        visible_apps,
         by_app,
         trends,
         providers,
@@ -246,4 +302,58 @@ pub async fn get_usage_overview(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok((StatusCode::OK, Json(result)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::VisibleApps;
+
+    #[test]
+    fn ordered_visible_usage_apps_respects_order_and_folds_claude_desktop() {
+        let mut settings = AppSettings::default();
+        settings.app_order = Some(vec![
+            "kimi".to_string(),
+            "claude-desktop".to_string(),
+            "codex".to_string(),
+            "claude".to_string(),
+        ]);
+        let mut vis = VisibleApps::default();
+        vis.claude = false;
+        vis.claude_desktop = true;
+        vis.codex = true;
+        vis.kimi = true;
+        vis.gemini = false;
+        settings.visible_apps = Some(vis);
+
+        let apps = ordered_visible_usage_apps(&settings);
+        let kimi_pos = apps.iter().position(|a| a == "kimi").unwrap();
+        let claude_pos = apps.iter().position(|a| a == "claude").unwrap();
+        let codex_pos = apps.iter().position(|a| a == "codex").unwrap();
+        assert!(kimi_pos < claude_pos && claude_pos < codex_pos);
+        assert!(!apps.iter().any(|a| a == "claude-desktop"));
+        assert!(!apps.iter().any(|a| a == "gemini"));
+    }
+
+    #[test]
+    fn usage_overview_serializes_visible_apps_camel_case() {
+        let ov = LanUsageOverview {
+            generated_at: 1,
+            first_date: None,
+            currency: "USD".to_string(),
+            exchange_rates: None,
+            summary: aggregate_summaries(&[]),
+            visible_apps: vec!["claude".to_string(), "codex".to_string()],
+            by_app: Vec::new(),
+            trends: Vec::new(),
+            providers: Vec::new(),
+            models: Vec::new(),
+            recent_logs: Vec::new(),
+        };
+        let v = serde_json::to_value(&ov).unwrap();
+        assert_eq!(
+            v["visibleApps"],
+            serde_json::json!(["claude", "codex"])
+        );
+    }
 }

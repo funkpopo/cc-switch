@@ -3,12 +3,21 @@
 //! 严格只读：不暴露任何 OAuth Token / Refresh Token / API Key / 本地路径，
 //! 也不提供任何增删改或切号能力。Antigravity 非当前登录账号绝不启动 `agy` CLI。
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
+use url::{Host, Url};
 
 use crate::app_config::AppType;
 use crate::commands::{
@@ -29,7 +38,17 @@ use super::config::now_millis;
 use super::LanCompanionManager;
 
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const AVATAR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DATA_AVATAR_LEN: usize = 256 * 1024;
 const WARN_BELOW_PERCENT: f64 = 20.0;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedAvatar {
+    pub updated_at: Instant,
+    pub content_type: &'static str,
+    pub bytes: Bytes,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +75,8 @@ pub struct LanAuthSection {
 pub struct LanAuthAccount {
     pub id: String,
     pub login: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
     pub domain: String,
@@ -115,6 +136,9 @@ pub(super) struct CachedQuotaEntry {
     pub error: Option<String>,
     pub extras: Vec<String>,
     pub rows: Vec<LanQuotaRow>,
+    pub profile_login: Option<String>,
+    pub avatar_url: Option<String>,
+    pub grant_fingerprint: Option<String>,
 }
 
 impl CachedQuotaEntry {
@@ -129,6 +153,9 @@ impl CachedQuotaEntry {
                 error: None,
                 extras: Vec::new(),
                 rows: Vec::new(),
+                profile_login: None,
+                avatar_url: None,
+                grant_fingerprint: None,
             };
         }
         if !quota.success {
@@ -146,6 +173,9 @@ impl CachedQuotaEntry {
                 error: Some(sanitize_error(&reason)),
                 extras: Vec::new(),
                 rows: Vec::new(),
+                profile_login: None,
+                avatar_url: None,
+                grant_fingerprint: None,
             };
         }
 
@@ -202,6 +232,9 @@ impl CachedQuotaEntry {
             error: None,
             extras,
             rows,
+            profile_login: None,
+            avatar_url: None,
+            grant_fingerprint: None,
         }
     }
 
@@ -279,6 +312,9 @@ impl CachedQuotaEntry {
             error: None,
             extras: Vec::new(),
             rows,
+            profile_login: None,
+            avatar_url: None,
+            grant_fingerprint: None,
         }
     }
 
@@ -303,6 +339,9 @@ impl CachedQuotaEntry {
                 error: Some(sanitize_error(&err)),
                 extras: Vec::new(),
                 rows: Vec::new(),
+                profile_login: None,
+                avatar_url: None,
+                grant_fingerprint: None,
             };
         }
         if total <= 0.0 && !unlimited && note.is_some() {
@@ -315,6 +354,9 @@ impl CachedQuotaEntry {
                 error: None,
                 extras: Vec::new(),
                 rows: Vec::new(),
+                profile_login: None,
+                avatar_url: None,
+                grant_fingerprint: None,
             };
         }
         let mut rows = Vec::new();
@@ -368,6 +410,9 @@ impl CachedQuotaEntry {
             error: None,
             extras,
             rows,
+            profile_login: None,
+            avatar_url: None,
+            grant_fingerprint: None,
         }
     }
 
@@ -421,6 +466,33 @@ impl CachedQuotaEntry {
             error: status.error.as_deref().map(sanitize_error),
             extras: Vec::new(),
             rows,
+            profile_login: status
+                .profile
+                .as_ref()
+                .and_then(|p| p.name.clone().or_else(|| p.contact.clone())),
+            avatar_url: status
+                .profile
+                .as_ref()
+                .and_then(|p| sanitize_avatar_url(p.avatar_url.clone())),
+            grant_fingerprint: status.grant_fingerprint.clone(),
+        }
+    }
+}
+
+impl CachedQuotaEntry {
+    fn failed(error: String) -> Self {
+        Self {
+            updated_at: Instant::now(),
+            queried_at_ms: Some(now_millis()),
+            quota_status: "failed".to_string(),
+            badge: None,
+            note: None,
+            error: Some(sanitize_error(&error)),
+            extras: Vec::new(),
+            rows: Vec::new(),
+            profile_login: None,
+            avatar_url: None,
+            grant_fingerprint: None,
         }
     }
 }
@@ -489,6 +561,117 @@ fn sanitize_error(raw: &str) -> String {
     let trimmed = raw.trim();
     let single_line = trimmed.lines().next().unwrap_or(trimmed);
     single_line.chars().take(160).collect()
+}
+
+fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            let benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || cgnat
+                || benchmark
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || unique_local
+                || link_local
+        }
+    }
+}
+
+fn is_public_https_avatar_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => !is_non_global_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => !is_non_global_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || !host.contains('.')
+            {
+                return false;
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return !is_non_global_ip(ip);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+fn decode_data_image_uri(raw: &str) -> Option<(&'static str, Vec<u8>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_DATA_AVATAR_LEN {
+        return None;
+    }
+    let (meta, payload) = trimmed.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    let rest = meta_lower.strip_prefix("data:image/")?;
+    let subtype = rest.strip_suffix(";base64")?;
+    let declared_ok = matches!(subtype, "png" | "jpeg" | "jpg" | "gif" | "webp" | "bmp");
+    if !declared_ok {
+        return None;
+    }
+    let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = BASE64_STANDARD.decode(compact.as_bytes()).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+        return None;
+    }
+    let mime = detect_raster_image_mime(&bytes)?;
+    Some((mime, bytes))
+}
+
+fn sanitize_avatar_url(raw: Option<String>) -> Option<String> {
+    let s = raw?.trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    if is_public_https_avatar_url(&s) || decode_data_image_uri(&s).is_some() {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 struct SectionMeta {
@@ -725,6 +908,7 @@ pub async fn build_auth_overview(
                         let mut item = LanAuthAccount {
                             id: acc.id.clone(),
                             login: acc.label(),
+                            avatar_url: None,
                             badge: format_claude_badge(
                                 acc.plan.as_deref(),
                                 acc.rate_limit_tier.as_deref(),
@@ -765,6 +949,7 @@ pub async fn build_auth_overview(
                         let mut item = LanAuthAccount {
                             id: acc.id.clone(),
                             login: acc.login,
+                            avatar_url: sanitize_avatar_url(acc.avatar_url),
                             badge: None,
                             domain: acc.github_domain,
                             is_default: default_id.as_deref() == Some(acc.id.as_str()),
@@ -804,6 +989,7 @@ pub async fn build_auth_overview(
                         let mut item = LanAuthAccount {
                             id: acc.id.clone(),
                             login: acc.login,
+                            avatar_url: sanitize_avatar_url(acc.avatar_url),
                             badge: None,
                             domain: acc.github_domain,
                             is_default: default_id.as_deref() == Some(acc.id.as_str()),
@@ -843,6 +1029,7 @@ pub async fn build_auth_overview(
                         let mut item = LanAuthAccount {
                             id: acc.id.clone(),
                             login: acc.login,
+                            avatar_url: sanitize_avatar_url(acc.avatar_url),
                             badge: None,
                             domain: acc.github_domain,
                             is_default: default_id.as_deref() == Some(acc.id.as_str()),
@@ -883,6 +1070,7 @@ pub async fn build_auth_overview(
                             let mut item = LanAuthAccount {
                                 id: acc.id.clone(),
                                 login: acc.nickname.unwrap_or(acc.name),
+                                avatar_url: sanitize_avatar_url(acc.avatar_url),
                                 badge: None,
                                 domain: region_str,
                                 is_default: current.as_deref() == Some(acc.id.as_str()),
@@ -905,72 +1093,52 @@ pub async fn build_auth_overview(
                 }
             }
             "dsh_account" => {
-                let cached = manager.get_cached_quota("dsh_account", "default");
-                let status = if let Some(entry) = cached {
-                    // Use local login info without blocking on network.
-                    match crate::services::dsh_account::status(false).await {
-                        Ok(local) if local.signed_in => {
-                            let login = local
-                                .profile
-                                .as_ref()
-                                .and_then(|p| p.name.clone().or_else(|| p.contact.clone()))
-                                .unwrap_or_else(|| "DeepSeek".to_string());
-                            let mut item = LanAuthAccount {
-                                id: "default".to_string(),
-                                login,
-                                badge: None,
-                                domain: local.issuer.unwrap_or_else(|| "platform.deepseek.com".to_string()),
-                                is_default: true,
-                                requires_reauth: local.expired,
-                                expires_at: None,
-                                queried_at: None,
-                                quota_status: "idle".to_string(),
-                                note: None,
-                                error: None,
-                                extras: Vec::new(),
-                                rows: Vec::new(),
-                            };
-                            let stale = entry.updated_at.elapsed() >= CACHE_TTL;
-                            apply_cached(&mut item, Some(entry), manual_only);
-                            if stale {
-                                stale_keys.push(("dsh_account".to_string(), "default".to_string(), true));
-                            }
-                            Some(item)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    match crate::services::dsh_account::status(false).await {
-                        Ok(local) if local.signed_in => {
-                            let login = local
-                                .profile
-                                .as_ref()
-                                .and_then(|p| p.name.clone().or_else(|| p.contact.clone()))
-                                .unwrap_or_else(|| "DeepSeek".to_string());
-                            let mut item = LanAuthAccount {
-                                id: "default".to_string(),
-                                login,
-                                badge: None,
-                                domain: local.issuer.unwrap_or_else(|| "platform.deepseek.com".to_string()),
-                                is_default: true,
-                                requires_reauth: local.expired,
-                                expires_at: None,
-                                queried_at: None,
-                                quota_status: "idle".to_string(),
-                                note: None,
-                                error: None,
-                                extras: Vec::new(),
-                                rows: Vec::new(),
-                            };
-                            apply_cached(&mut item, None, manual_only);
+                if let Ok(local) = crate::services::dsh_account::status(false).await {
+                    if local.signed_in {
+                        let cached = manager
+                            .get_cached_quota("dsh_account", "default")
+                            .filter(|c| {
+                                c.grant_fingerprint.is_none()
+                                    || c.grant_fingerprint == local.grant_fingerprint
+                            });
+                        let login = local
+                            .profile
+                            .as_ref()
+                            .and_then(|p| p.name.clone().or_else(|| p.contact.clone()))
+                            .or_else(|| cached.as_ref().and_then(|c| c.profile_login.clone()))
+                            .unwrap_or_else(|| "DeepSeek".to_string());
+                        let avatar_url = sanitize_avatar_url(
+                            local.profile.as_ref().and_then(|p| p.avatar_url.clone()),
+                        )
+                        .or_else(|| cached.as_ref().and_then(|c| c.avatar_url.clone()));
+                        let mut item = LanAuthAccount {
+                            id: "default".to_string(),
+                            login,
+                            avatar_url,
+                            badge: None,
+                            domain: local
+                                .issuer
+                                .unwrap_or_else(|| "platform.deepseek.com".to_string()),
+                            is_default: true,
+                            requires_reauth: local.expired,
+                            expires_at: None,
+                            queried_at: None,
+                            quota_status: "idle".to_string(),
+                            note: None,
+                            error: None,
+                            extras: Vec::new(),
+                            rows: Vec::new(),
+                        };
+                        let stale = cached
+                            .as_ref()
+                            .map(|e| e.updated_at.elapsed() >= CACHE_TTL)
+                            .unwrap_or(true);
+                        apply_cached(&mut item, cached, manual_only);
+                        if stale {
                             stale_keys.push(("dsh_account".to_string(), "default".to_string(), true));
-                            Some(item)
                         }
-                        _ => None,
+                        accounts.push(item);
                     }
-                };
-                if let Some(item) = status {
-                    accounts.push(item);
                 }
             }
             "agy_oauth" => {
@@ -996,6 +1164,7 @@ pub async fn build_auth_overview(
                             let mut item = LanAuthAccount {
                                 id: acc.id.clone(),
                                 login: acc.label(),
+                                avatar_url: None,
                                 badge: None,
                                 domain: "google.com".to_string(),
                                 is_default,
@@ -1036,6 +1205,7 @@ pub async fn build_auth_overview(
                             let mut item = LanAuthAccount {
                                 id: acc.id.clone(),
                                 login: acc.label(),
+                                avatar_url: None,
                                 badge: acc.plan.or(acc.kind),
                                 domain: acc.edition.auth_domain().to_string(),
                                 is_default,
@@ -1071,6 +1241,7 @@ pub async fn build_auth_overview(
                             let mut item = LanAuthAccount {
                                 id: acc.id.clone(),
                                 login: acc.label(),
+                                avatar_url: None,
                                 badge: None,
                                 domain: acc.domain.unwrap_or_default(),
                                 is_default,
@@ -1105,6 +1276,7 @@ pub async fn build_auth_overview(
                             accounts.push(LanAuthAccount {
                                 id: acc.id,
                                 login,
+                                avatar_url: None,
                                 badge,
                                 domain: "qoder".to_string(),
                                 is_default: acc.is_current,
@@ -1135,6 +1307,7 @@ pub async fn build_auth_overview(
                             let mut item = LanAuthAccount {
                                 id: acc.id.clone(),
                                 login: acc.login,
+                                avatar_url: None,
                                 badge: Some(acc.profile.clone()),
                                 domain: acc.profile,
                                 is_default,
@@ -1214,16 +1387,7 @@ async fn refresh_one(
                     }
                     Some(CachedQuotaEntry::from_subscription(&q.quota))
                 }
-                Err(err) => Some(CachedQuotaEntry {
-                    updated_at: Instant::now(),
-                    queried_at_ms: Some(now_millis()),
-                    quota_status: "failed".to_string(),
-                    badge: None,
-                    note: None,
-                    error: Some(sanitize_error(&err)),
-                    extras: Vec::new(),
-                    rows: Vec::new(),
-                }),
+                Err(err) => Some(CachedQuotaEntry::failed(err)),
             }
         }
         "github_copilot" => {
@@ -1236,16 +1400,7 @@ async fn refresh_one(
                     .await;
                 match res {
                     Ok(usage) => Some(CachedQuotaEntry::from_copilot(&usage)),
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err.to_string())),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err.to_string())),
                 }
             } else {
                 None
@@ -1264,16 +1419,7 @@ async fn refresh_one(
                         }
                         Some(CachedQuotaEntry::from_subscription(&q))
                     }
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err)),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err)),
                 }
             } else {
                 None
@@ -1294,16 +1440,7 @@ async fn refresh_one(
                         }
                         Some(CachedQuotaEntry::from_subscription(&q))
                     }
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err)),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err)),
                 }
             } else {
                 None
@@ -1318,16 +1455,7 @@ async fn refresh_one(
                         }
                         Some(CachedQuotaEntry::from_subscription(&q))
                     }
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err)),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err)),
                 }
             } else {
                 None
@@ -1335,16 +1463,7 @@ async fn refresh_one(
         }
         "dsh_account" => match crate::services::dsh_account::status(true).await {
             Ok(status) => Some(CachedQuotaEntry::from_dsh(&status)),
-            Err(err) => Some(CachedQuotaEntry {
-                updated_at: Instant::now(),
-                queried_at_ms: Some(now_millis()),
-                quota_status: "failed".to_string(),
-                badge: None,
-                note: None,
-                error: Some(sanitize_error(&err)),
-                extras: Vec::new(),
-                rows: Vec::new(),
-            }),
+            Err(err) => Some(CachedQuotaEntry::failed(err)),
         },
         "agy_oauth" => {
             if let Some(state) = app.try_state::<AgyAccountState>() {
@@ -1365,16 +1484,7 @@ async fn refresh_one(
                             }
                             Some(CachedQuotaEntry::from_subscription(&q))
                         }
-                        Err(err) => Some(CachedQuotaEntry {
-                            updated_at: Instant::now(),
-                            queried_at_ms: Some(now_millis()),
-                            quota_status: "failed".to_string(),
-                            badge: None,
-                            note: None,
-                            error: Some(sanitize_error(&err)),
-                            extras: Vec::new(),
-                            rows: Vec::new(),
-                        }),
+                        Err(err) => Some(CachedQuotaEntry::failed(err)),
                     }
                 } else {
                     state
@@ -1433,16 +1543,7 @@ async fn refresh_one(
                             ))
                         }
                     }
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err.to_string())),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err.to_string())),
                 }
             } else {
                 None
@@ -1474,16 +1575,7 @@ async fn refresh_one(
                         if success { None } else { error },
                         None,
                     )),
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err.to_string())),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err.to_string())),
                 }
             } else {
                 None
@@ -1493,16 +1585,7 @@ async fn refresh_one(
             if let Some(state) = app.try_state::<StepCodeAccountState>() {
                 match state.0.quota(account_id, force).await {
                     Ok(q) => Some(CachedQuotaEntry::from_subscription(&q)),
-                    Err(err) => Some(CachedQuotaEntry {
-                        updated_at: Instant::now(),
-                        queried_at_ms: Some(now_millis()),
-                        quota_status: "failed".to_string(),
-                        badge: None,
-                        note: None,
-                        error: Some(sanitize_error(&err.to_string())),
-                        extras: Vec::new(),
-                        rows: Vec::new(),
-                    }),
+                    Err(err) => Some(CachedQuotaEntry::failed(err.to_string())),
                 }
             } else {
                 None
@@ -1561,4 +1644,299 @@ pub async fn post_auth_refresh(
 
     super::notify_auth_updated();
     Ok(Json(build_auth_overview(&app, &manager).await))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthAvatarQuery {
+    pub target: String,
+    pub account_id: String,
+}
+
+async fn resolve_account_avatar_url(
+    app: &AppHandle,
+    manager: &LanCompanionManager,
+    target: &str,
+    account_id: &str,
+) -> Option<String> {
+    let raw = match target {
+        "github_copilot" => {
+            let state = app.try_state::<CopilotAuthState>()?;
+            let status = state.0.read().await.get_status().await;
+            status
+                .accounts
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.avatar_url)
+        }
+        "codex_oauth" => {
+            let state = app.try_state::<CodexOAuthState>()?;
+            let status = state.0.get_status().await;
+            status
+                .accounts
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.avatar_url)
+        }
+        "xai_oauth" => {
+            let state = app.try_state::<XaiOAuthState>()?;
+            let status = state.0.read().await.get_status().await;
+            status
+                .accounts
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.avatar_url)
+        }
+        "kimi_oauth" => {
+            let state = app.try_state::<KimiOAuthManager>()?;
+            let status = state.status(false).await.ok()?;
+            status
+                .accounts
+                .into_iter()
+                .find(|a| a.id == account_id)
+                .and_then(|a| a.avatar_url)
+        }
+        "dsh_account" => {
+            if account_id != "default" {
+                return None;
+            }
+            let local = crate::services::dsh_account::status(false).await.ok()?;
+            if !local.signed_in {
+                return None;
+            }
+            let cached = manager
+                .get_cached_quota("dsh_account", "default")
+                .filter(|c| {
+                    c.grant_fingerprint.is_none()
+                        || c.grant_fingerprint == local.grant_fingerprint
+                });
+            if let Some(url) = local
+                .profile
+                .as_ref()
+                .and_then(|p| p.avatar_url.clone())
+                .or_else(|| cached.as_ref().and_then(|c| c.avatar_url.clone()))
+            {
+                Some(url)
+            } else if cached.is_none() && !get_settings().official_quota_manual_only {
+                let fresh = crate::services::dsh_account::status(true).await.ok()?;
+                let entry = CachedQuotaEntry::from_dsh(&fresh);
+                let url = entry.avatar_url.clone();
+                manager.put_cached_quota("dsh_account", "default", entry);
+                url
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    sanitize_avatar_url(raw)
+}
+
+fn image_response(content_type: &'static str, body: Bytes) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=1800"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Authenticated, SSRF-free avatar proxy for paired LAN mobile clients.
+/// Looks up the account's own registered `avatar_url` on desktop; never accepts an arbitrary URL.
+pub async fn get_auth_avatar(
+    State(manager): State<LanCompanionManager>,
+    Query(query): Query<AuthAvatarQuery>,
+) -> Result<Response, StatusCode> {
+    let Some(app) = manager.app_handle() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let target = query.target.trim();
+    let account_id = query.account_id.trim();
+    if target.is_empty() || account_id.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(url) = resolve_account_avatar_url(&app, &manager, target, account_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some((mime, raw)) = decode_data_image_uri(&url) {
+        return Ok(image_response(mime, Bytes::from(raw)));
+    }
+    if let Some(cached) = manager.get_cached_avatar(&url) {
+        return Ok(image_response(cached.content_type, cached.bytes));
+    }
+
+    let builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if !is_public_https_avatar_url(attempt.url().as_str()) {
+                return attempt.error("blocked non-public redirect target");
+            }
+            attempt.follow()
+        }));
+    let client =
+        crate::proxy::http_client::build_for_url(builder, &url).map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let mut resp = client
+        .get(&url)
+        .header(
+            header::ACCEPT,
+            "image/png, image/jpeg, image/webp, image/gif;q=0.9, image/*;q=0.8",
+        )
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::USER_AGENT, "CC-Switch/4.0")
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+        if buf.len() + chunk.len() > MAX_AVATAR_BYTES {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.is_empty() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let content_type = detect_raster_image_mime(&buf).ok_or(StatusCode::BAD_GATEWAY)?;
+    let bytes = Bytes::from(buf);
+    manager.put_cached_avatar(
+        url,
+        CachedAvatar {
+            updated_at: Instant::now(),
+            content_type,
+            bytes: bytes.clone(),
+        },
+    );
+    Ok(image_response(content_type, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::dsh_account::{DshAccountProfile, DshAccountStatus};
+
+    const ONE_PX_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c\x44\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82";
+
+    #[test]
+    fn lan_auth_account_avatar_url_serialization() {
+        let mut acc = LanAuthAccount {
+            id: "gh-1".to_string(),
+            login: "octocat".to_string(),
+            avatar_url: None,
+            badge: None,
+            domain: "github.com".to_string(),
+            is_default: true,
+            requires_reauth: false,
+            expires_at: None,
+            queried_at: None,
+            quota_status: "idle".to_string(),
+            note: None,
+            error: None,
+            extras: Vec::new(),
+            rows: Vec::new(),
+        };
+        let without = serde_json::to_value(&acc).unwrap();
+        assert!(without.get("avatarUrl").is_none());
+
+        acc.avatar_url = Some("https://avatars.githubusercontent.com/u/1?v=4".to_string());
+        let with = serde_json::to_value(&acc).unwrap();
+        assert_eq!(
+            with["avatarUrl"].as_str(),
+            Some("https://avatars.githubusercontent.com/u/1?v=4")
+        );
+    }
+
+    #[test]
+    fn avatar_url_sanitization_blocks_ssrf_and_svg() {
+        let valid_data_uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(ONE_PX_PNG));
+        assert!(
+            sanitize_avatar_url(Some(
+                "https://avatars.githubusercontent.com/u/1?v=4".to_string()
+            ))
+            .is_some()
+        );
+        assert!(sanitize_avatar_url(Some(valid_data_uri)).is_some());
+
+        let rejected = [
+            "http://avatars.githubusercontent.com/u/1?v=4",
+            "https://localhost/avatar.png",
+            "https://sub.localhost/avatar.png",
+            "https://printer.local/avatar.png",
+            "https://127.0.0.1/avatar.png",
+            "https://192.168.1.10/avatar.png",
+            "https://10.0.0.5/avatar.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/avatar.png",
+            "https://[fe80::1]/avatar.png",
+            "https://user:pass@avatars.githubusercontent.com/u/1",
+            "https://intranet/avatar.png",
+            "data:image/svg+xml;base64,PHN2Zy8+",
+            "data:image/png;base64,aGVsbG8=",
+        ];
+        for url in rejected {
+            assert!(
+                sanitize_avatar_url(Some(url.to_string())).is_none(),
+                "expected {url} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_raster_image_mime_recognizes_formats() {
+        assert_eq!(detect_raster_image_mime(ONE_PX_PNG), Some("image/png"));
+        assert_eq!(
+            detect_raster_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(detect_raster_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(
+            detect_raster_image_mime(b"RIFF\x12\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_raster_image_mime(b"BM\x36\x00"), Some("image/bmp"));
+        assert_eq!(detect_raster_image_mime(b"<html>nope</html>"), None);
+        assert_eq!(detect_raster_image_mime(b"<svg></svg>"), None);
+    }
+
+    #[test]
+    fn dsh_cached_entry_preserves_profile_and_avatar() {
+        let status = DshAccountStatus {
+            signed_in: true,
+            queried: true,
+            grant_fingerprint: Some("fp-abc".to_string()),
+            profile: Some(DshAccountProfile {
+                id: Some("u1".to_string()),
+                name: Some("Alice".to_string()),
+                contact: Some("138****0000".to_string()),
+                avatar_url: Some("https://cdn.deepseek.com/avatars/alice.png".to_string()),
+            }),
+            ..Default::default()
+        };
+        let entry = CachedQuotaEntry::from_dsh(&status);
+        assert_eq!(entry.profile_login.as_deref(), Some("Alice"));
+        assert_eq!(
+            entry.avatar_url.as_deref(),
+            Some("https://cdn.deepseek.com/avatars/alice.png")
+        );
+        assert_eq!(entry.grant_fingerprint.as_deref(), Some("fp-abc"));
+    }
 }
